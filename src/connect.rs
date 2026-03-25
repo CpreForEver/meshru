@@ -1,24 +1,32 @@
 
+use btleplug;
+use btleplug::api::{Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType};
+use btleplug::platform::{Adapter, Manager, Peripheral};
+use futures_util::StreamExt;
+use hex;
+use prost::Message;
 use std::future::Future;
 use std::time::Duration;
-use btleplug;
-use btleplug::api::{Central, Manager as _, Peripheral as _, ScanFilter};
-use btleplug::platform::Manager;
-use btleplug::platform::{Adapter, Peripheral};
 use tokio::time;
+use uuid::Uuid;
 
-pub enum MeshActions {
-    FromRadio,
-    ToRadio,
-    FromNum,
-    LogRecord,
-    LogAsString,
-}
+use protobufs::meshtastic::{to_radio, ToRadio};
+
+const FROM_RADIO_UUID: Uuid = uuid::uuid!("2c55e69e-4993-11ed-b878-0242ac120002");
+const TO_RADIO_UUID: Uuid = uuid::uuid!("f75c76d2-129e-4dad-a1dd-7866124401e7");
+const FROM_NUM_UUID: Uuid = uuid::uuid!("ed9da18c-a800-4f66-a670-aa7547e34453");
+const LOG_RECORD_UUID: Uuid = uuid::uuid!("5a3d6e49-06e6-4423-9944-e9de8cdf9547");
+
+const HEADER: [u8; 2] = [0x94, 0xC3];
 
 #[derive(Debug)]
 pub struct Meshtastic {
     name: String,
     peripheral: Peripheral,
+    char_from: Characteristic,
+    char_to: Characteristic,
+    char_num: Characteristic,
+    char_log: Characteristic,
 }
 
 impl Meshtastic {
@@ -29,21 +37,73 @@ impl Meshtastic {
             let central = adapters.into_iter().nth(0).unwrap();
 
             central.start_scan(ScanFilter::default()).await?;
-            time::sleep(Duration::from_secs(2)).await;
+            let _ = time::sleep(Duration::from_secs(2)).await;
 
-            let p = connect_meshru(&central, &name).await.unwrap();
-            p.connect().await?;
+            let p = connect_meshru(&central, &name).await
+                .map_err(|err| btleplug::Error::Other(format!("Could not find device: {:?}", err).into()))?;
+
+            let _ = p.connect().await.map_err(|err| "Could not connect: {err}");
+            let _ = time::sleep(Duration::from_secs(2)).await;
             p.discover_services().await?;
+            let _ = time::sleep(Duration::from_secs(2)).await;
+
+            let from = get_characteristic(&p, FROM_RADIO_UUID);
+            let to = get_characteristic(&p, TO_RADIO_UUID);
+            let num = get_characteristic(&p, FROM_NUM_UUID);
+            let log = get_characteristic(&p, LOG_RECORD_UUID);
 
             Ok::<Meshtastic, btleplug::Error>(Meshtastic {
                 name: name,
                 peripheral: p,
+                char_from: from,
+                char_to: to,
+                char_num: num,
+                char_log: log,
             })
         }
     }
+
+    pub async fn send_message(&self, message: Vec<u8>) -> Result<(), btleplug::Error>{
+        self.peripheral.write(&self.char_to, &message, WriteType::WithResponse).await?;
+        Ok(())
+    }
+
+    pub async fn start_service(&self) -> Result<(), btleplug::Error>{
+        let request_config = ToRadio {
+            payload_variant: Some(to_radio::PayloadVariant::WantConfigId(123456)),
+        };
+
+        let mut buf = Vec::new();
+        request_config.encode(&mut buf).unwrap();
+        let message = create_message(&mut buf);
+
+        println!("Sending message {}", hex::encode(&message));
+        self.send_message(message).await?;
+        let _ = time::sleep(Duration::from_millis(200));
+
+        println!("Subscribing");
+        self.peripheral.subscribe(&self.char_num).await?;
+
+        println!("Waiting for notifications from device");
+        let mut notify_stream = self.peripheral.notifications().await?;
+        while let Some(event) = notify_stream.next().await {
+            println!("Notification from {:?}", event);
+        }
+
+        Ok(())
+    }
 }
 
-async fn connect_meshru(central: &Adapter, name: &String) -> Option<Peripheral> {
+fn create_message(mut buf: &mut Vec<u8>) -> Vec<u8> {
+    let mut message = Vec::from(HEADER);
+    let len: u16 = buf.len() as u16;
+    let mut lenv = len.to_be_bytes().to_vec();
+    message.append(&mut lenv);
+    message.append(&mut buf);
+    message
+}
+
+async fn connect_meshru(central: &Adapter, name: &String) -> Result<Peripheral, String> {
     for p in central.peripherals().await.unwrap() {
         if p.properties()
             .await
@@ -53,8 +113,13 @@ async fn connect_meshru(central: &Adapter, name: &String) -> Option<Peripheral> 
             .iter()
             .any(|n| n.contains(&*name))
         {
-            return Some(p);
+            return Ok(p);
         }
    }
-   None
+   Err("No peripheral with name found".to_string())
+}
+
+fn get_characteristic(peripheral: &Peripheral, id: Uuid) -> Characteristic {
+    let chars = peripheral.characteristics();
+    chars.iter().find(|c| c.uuid == id).unwrap().clone()
 }
