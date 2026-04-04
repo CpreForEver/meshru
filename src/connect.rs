@@ -37,21 +37,22 @@ impl Meshtastic {
             let central = adapters.into_iter().nth(0).unwrap();
 
             central.start_scan(ScanFilter::default()).await?;
-            let _ = time::sleep(Duration::from_secs(2)).await;
+            time::sleep(Duration::from_secs(2)).await;
+            let p = connect_meshru(&central, &name).await?;
 
-            let p = connect_meshru(&central, &name).await
-                .map_err(|err| btleplug::Error::Other(format!("Could not find device: {:?}", err).into()))?;
-
-            let _ = p.connect().await.map_err(|err| "Could not connect: {err}");
-            let _ = time::sleep(Duration::from_secs(2)).await;
+            println!("Connecting...");
+            p.connect().await?;
+            time::sleep(Duration::from_secs(2)).await;
+            println!("Discovering...");
             p.discover_services().await?;
-            let _ = time::sleep(Duration::from_secs(2)).await;
+            time::sleep(Duration::from_secs(2)).await;
 
             let from = get_characteristic(&p, FROM_RADIO_UUID);
             let to = get_characteristic(&p, TO_RADIO_UUID);
             let num = get_characteristic(&p, FROM_NUM_UUID);
             let log = get_characteristic(&p, LOG_RECORD_UUID);
 
+            println!("Device Ready");
             Ok::<Meshtastic, btleplug::Error>(Meshtastic {
                 name: name,
                 peripheral: p,
@@ -69,17 +70,24 @@ impl Meshtastic {
     }
 
     pub async fn start_service(&self) -> Result<(), btleplug::Error>{
+
+        println!("Starting service...");
         let request_config = ToRadio {
-            payload_variant: Some(to_radio::PayloadVariant::WantConfigId(123456)),
+            payload_variant: Some(to_radio::PayloadVariant::WantConfigId(3)),
         };
 
         let mut buf = Vec::new();
         request_config.encode(&mut buf).unwrap();
         let message = create_message(&mut buf);
 
-        println!("Sending message {}", hex::encode(&message));
+        println!("Sending Startup Message {}", hex::encode(&message));
         self.send_message(message).await?;
-        let _ = time::sleep(Duration::from_millis(200));
+        time::sleep(Duration::from_millis(200)).await;
+
+        println!("Initial download of data");
+        while let Ok(message) = self.peripheral.read(&self.char_from).await {
+            println!("Message received: {:?}", message);
+        }
 
         println!("Subscribing");
         self.peripheral.subscribe(&self.char_num).await?;
@@ -92,6 +100,10 @@ impl Meshtastic {
 
         Ok(())
     }
+
+    pub async fn stop_service(&self) -> Result<(), btleplug::Error>{
+        self.peripheral.disconnect().await
+    }
 }
 
 fn create_message(mut buf: &mut Vec<u8>) -> Vec<u8> {
@@ -103,7 +115,7 @@ fn create_message(mut buf: &mut Vec<u8>) -> Vec<u8> {
     message
 }
 
-async fn connect_meshru(central: &Adapter, name: &String) -> Result<Peripheral, String> {
+async fn connect_meshru(central: &Adapter, name: &String) -> Result<Peripheral, btleplug::Error> {
     for p in central.peripherals().await.unwrap() {
         if p.properties()
             .await
@@ -116,7 +128,7 @@ async fn connect_meshru(central: &Adapter, name: &String) -> Result<Peripheral, 
             return Ok(p);
         }
    }
-   Err("No peripheral with name found".to_string())
+   Err(btleplug::Error::Other(format!("Could not find {name}").into()))
 }
 
 fn get_characteristic(peripheral: &Peripheral, id: Uuid) -> Characteristic {
